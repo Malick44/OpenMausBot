@@ -16,16 +16,23 @@ services:
   omb:
     init: true
     shm_size: 512m
+    # Vendor's named profiles support unprivileged bubblewrap; no extra capabilities.
+    security_opt:
+      - seccomp=/etc/mausbot/seccomp-omb-home.json
+      - apparmor=omb-home-narrow
+      - systempaths=unconfined
+      - no-new-privileges=true
     build:
       context: ./deploy/local
       args:
-        BASE_IMAGE: ghcr.io/milind-soni/openmausbot:v0.1.219
+        BASE_IMAGE: ghcr.io/milind-soni/openmausbot:v0.1.220
         ENGINES: ${ENGINES:-@anthropic-ai/claude-code @openai/codex}
     restart: unless-stopped
     volumes:
       - omb-data:/data
       - omb-edge:/run/openmausbot
     environment:
+      OMB_BOT_BOX: required
       OMB_PORT: "8799"
       OMB_WEBHOOK_PORT: "8800"
       OMB_TUNNEL_SOCKET: /run/openmausbot/http.sock

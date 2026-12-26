@@ -18,7 +18,8 @@ services:
     shm_size: 512m
     # Vendor's named profiles support unprivileged bubblewrap; no extra capabilities.
     security_opt:
-      - seccomp=/etc/mausbot/seccomp-omb-home.json
+      # Coolify runs Compose in its helper, so use the identical checked-in profile.
+      - seccomp=./connector/profiles/seccomp-omb-home.json
       - apparmor=omb-home-narrow
       - systempaths=unconfined
       - no-new-privileges=true

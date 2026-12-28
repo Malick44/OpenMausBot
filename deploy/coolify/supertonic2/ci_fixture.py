@@ -90,14 +90,20 @@ def main():
     for svc, image in ((model, MODEL_IMAGE), (proxy, PROXY_IMAGE)):
         svc.pop("build")
         svc["image"] = image
+        assert svc["environment"]["CLOUDFLARE_TUNNEL_TOKEN"] == ""
     socket_volume = source["volumes"]["supertonic-socket"]
     socket_volume.pop("name", None)
     fake = {"image": PYTHON_IMAGE, "command": ["python", "-c", "import time; time.sleep(3600)"]}
-    fixture = {"services": {"omb": fake, "outsider": fake, "supertonic": model, "supertonic-proxy": proxy},
+    fixture = {"services": {"omb": dict(fake), "outsider": dict(fake), "supertonic": model, "supertonic-proxy": proxy},
                "volumes": {"supertonic-socket": socket_volume}}
 
     with tempfile.TemporaryDirectory() as directory:
         file = Path(directory) / "docker-compose.json"
+        # Reproduce Coolify's shared env_file, using only dummy values.
+        env_file = Path(directory) / ".env"
+        env_file.write_text("CLOUDFLARE_TUNNEL_TOKEN=synthetic_tunnel_marker\nFIXTURE_FAKE_SECRET=synthetic_marker\n")
+        for svc in fixture["services"].values():
+            svc["env_file"] = [str(env_file)]
         file.write_text(json.dumps(fixture))
         compose = ("docker", "compose", "-p", PROJECT, "-f", str(file))
         try:
@@ -112,7 +118,7 @@ def main():
             def wait_ready():
                 check = ("docker", "exec", cid("omb"), "python", "-c",
                          "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8701/health',timeout=3)) == {'app':'supertonic-2','ready':True}")
-                until = time.monotonic() + 120
+                until = time.monotonic() + 60
                 while time.monotonic() < until:
                     result = subprocess.run(check, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
                     if result.returncode == 0:
@@ -122,6 +128,7 @@ def main():
 
             def check_namespace():
                 app = inspect("omb")
+                assert "CLOUDFLARE_TUNNEL_TOKEN=synthetic_tunnel_marker" in app["Config"]["Env"]
                 x = inspect("supertonic")
                 y = inspect("supertonic-proxy")
                 assert x["HostConfig"]["NetworkMode"] == "none"
@@ -131,6 +138,9 @@ def main():
                     (y, 250000000, 128*1024**2, 32, True)):
                     h = service["HostConfig"]
                     assert service["Config"]["User"] == "65532:65532"
+                    env = service["Config"]["Env"]
+                    assert [value for value in env if value.startswith("CLOUDFLARE_TUNNEL_TOKEN=")] == ["CLOUDFLARE_TUNNEL_TOKEN="]
+                    assert all("synthetic_tunnel_marker" not in value for value in env)
                     assert h["ReadonlyRootfs"] and h["NanoCpus"] == cpu
                     assert h["Memory"] == memory and h["MemorySwap"] == memory and h["PidsLimit"] == pids
                     assert h["CapDrop"] == ["ALL"] and any("no-new-privileges" in opt for opt in h["SecurityOpt"])
@@ -144,6 +154,11 @@ def main():
                 run("docker", "exec", cid("outsider"), "python", "-c", OUTSIDE_NEGATIVE, ip)
                 run("docker", "exec", cid("supertonic"), "python", "-c", MODEL_ISOLATION)
                 assert run("docker", "exec", cid("supertonic-proxy"), "id", "-u", capture=True) == "65532"
+                for name in ("supertonic", "supertonic-proxy"):
+                    # PID1 is the scrubbed runtime process, not an init still holding the inherited environment.
+                    run("docker", "exec", cid(name), "sh", "-c",
+                        r"""set -e; vars=$(tr '\000' '\n' </proc/1/environ); test -n "$vars"; if printf '%s\n' "$vars" | grep -q -e CLOUDFLARE_TUNNEL_TOKEN= -e synthetic_tunnel_marker -e FIXTURE_FAKE_SECRET= -e synthetic_marker; then exit 1; fi""")
+                print("Container metadata blanks the dummy tunnel token; runtime PID1 environments contain neither dummy secret.")
 
             wait_ready()
             check_namespace()
@@ -157,13 +172,35 @@ def main():
             check_namespace()
             print("Model restart recovered the Unix socket.")
 
-            # Coolify's later upstream version bump recreates OMB. The proxy must follow its new network namespace.
-            before = cid("omb")
-            run(*compose, "up", "-d", "--no-build", "--force-recreate", "omb")
-            assert cid("omb") != before
+            # Coolify tags each buildable service by the deployment's commit and starts
+            # the full Compose stack. Reproduce a new commit's image references without
+            # rebuilding unrelated source or involving any real workload.
+            before = {name: cid(name) for name in ("omb", "supertonic", "supertonic-proxy")}
+            for name, old_image, new_image in (
+                ("omb", PYTHON_IMAGE, "omb-supertonic2-fixture-app:next"),
+                ("supertonic", MODEL_IMAGE, "omb-supertonic2:next"),
+                ("supertonic-proxy", PROXY_IMAGE, "omb-supertonic2-proxy:next")):
+                run("docker", "tag", old_image, new_image)
+                fixture["services"][name]["image"] = new_image
+            # The fake "outsider" must retain its own previous image.
+            fixture["services"]["outsider"]["image"] = PYTHON_IMAGE
+            file.write_text(json.dumps(fixture))
+            run(*compose, "up", "-d", "--no-build")
+            assert all(cid(name) != old for name, old in before.items())
             wait_ready()
             check_namespace()
-            print("App recreation preserved loopback proxy connectivity and resource-network isolation.")
+            print("New-commit full-stack update reattached the loopback proxy correctly.")
+
+            # Coolify also stops/removes old containers before a new deployment.
+            # Test the same-revision path, keeping the socket volume intact.
+            before = {name: cid(name) for name in ("omb", "supertonic", "supertonic-proxy")}
+            run(*compose, "stop")
+            run(*compose, "rm", "-f")
+            run(*compose, "up", "-d", "--no-build")
+            assert all(cid(name) != old for name, old in before.items())
+            wait_ready()
+            check_namespace()
+            print("Same-commit full-stack recreation preserved isolation and loopback connectivity.")
         finally:
             subprocess.run((*compose, "logs", "--no-color", "supertonic", "supertonic-proxy"), check=False)
             subprocess.run((*compose, "down", "-v", "--remove-orphans"), check=False)

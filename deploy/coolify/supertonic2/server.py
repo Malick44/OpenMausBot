@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import socket
+import signal
 import socketserver
 import stat
 import threading
@@ -338,7 +339,13 @@ def unix_service(path, engine):
     return service
 
 
+def stop_on_signal(signum, frame):
+    raise SystemExit(0)
+
+
 def main():
+    signal.signal(signal.SIGTERM, stop_on_signal)
+    signal.signal(signal.SIGINT, stop_on_signal)
     root = Path(os.environ.get("SUPERTONIC_ASSETS", "/opt/supertonic/assets"))
     engine = Engine(root)
     location = os.environ.get("SUPERTONIC_SOCKET")

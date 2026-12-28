@@ -58,9 +58,11 @@ services:
   supertonic:
     build:
       context: ./deploy/coolify/supertonic2
-    init: true
     restart: unless-stopped
     network_mode: none
+    # Coolify also injects the resource .env: explicit blank beats env_file.
+    environment:
+      CLOUDFLARE_TUNNEL_TOKEN: ""
     volumes:
       - type: volume
         source: supertonic-socket
@@ -79,7 +81,7 @@ services:
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
     healthcheck:
-      test: ["CMD", "python", "-c", "import os,server; assert server.check_unix_health(os.environ['SUPERTONIC_SOCKET'])"]
+      test: ["CMD", "python", "-c", "import server; assert server.check_unix_health('/run/supertonic/speech.sock')"]
       interval: 30s
       timeout: 5s
       start_period: 90s
@@ -89,9 +91,10 @@ services:
   supertonic-proxy:
     build:
       context: ./deploy/coolify/supertonic2-proxy
-    init: true
     restart: unless-stopped
     network_mode: service:omb
+    environment:
+      CLOUDFLARE_TUNNEL_TOKEN: ""
     depends_on:
       omb:
         condition: service_started
@@ -116,8 +119,8 @@ services:
     pids_limit: 32
     tmpfs:
       - /tmp:rw,noexec,nosuid,nodev,size=16m
-      - /data:rw,noexec,nosuid,nodev,size=16m
-      - /config:rw,noexec,nosuid,nodev,size=16m
+      - /data:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
+      - /config:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8701/health"]
       interval: 30s

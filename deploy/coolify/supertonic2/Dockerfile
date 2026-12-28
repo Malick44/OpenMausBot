@@ -16,4 +16,7 @@ COPY --from=assets /assets ./assets
 COPY vendor ./vendor
 COPY server.py .
 USER 65532:65532
-CMD ["python", "server.py"]
+# Coolify's generated Compose includes its shared .env for every service.
+# The inference process receives only its non-secret runtime settings.
+ENTRYPOINT ["/usr/bin/env", "-i", "PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/tmp", "PYTHONDONTWRITEBYTECODE=1", "PYTHONUNBUFFERED=1", "OMP_NUM_THREADS=2", "OPENBLAS_NUM_THREADS=1", "MKL_NUM_THREADS=1", "SUPERTONIC_SOCKET=/run/supertonic/speech.sock", "python"]
+CMD ["server.py"]

@@ -62,7 +62,13 @@ focus, or touch). It doesn't require a mic or an external voice provider.
   Caddy proxy (0.25 CPU, 128 MiB memory, cap-drop ALL, nonroot, read-only) only
   listens within OMB's network namespace and forwards allowed methods/paths
   over the dedicated Unix socket; no body logging or runtime external request.
-  WAV is returned in memory with
+  Coolify supplies the resource .env to Compose services, so the model and
+  proxy both explicitly blank the tunnel token in their service environment,
+  overriding env_file. Both entrypoints also use an independent environment
+  allowlist (no separate init process holding inherited variables). Verify
+  the token override by inspecting metadata **only for presence/empty state
+  without printing any values**, and confirm OMB/tunnel still operate. Docker
+  host/admin metadata remains separate; never put credentials in speech text. WAV is returned in memory with
   `Cache-Control: no-store`.
 - The existing authenticated OMB routes prepare/redact/split Markdown and
   speak each block. Sidecar validates a 500-character request cap, fixed
@@ -113,15 +119,23 @@ app and neighboring containers, with no user data or host port. It verifies
 the exact network mode, permissions and limits; only loopback in the model,
 no TCP listener, mode-0600 socket, loopback-only access from the fake OMB
 namespace (rejects neighboring network peers), real private WAV playback
-through the proxy, 50 voices, recovery after model restart and reattachment
-when the OMB container is recreated. No audio or model artifact is uploaded.
+through the proxy, 50 voices, absence of an injected synthetic secret in
+runtime PID1 environments, recovery after model restart, and reattachment after
+a full new-commit deployment and same-commit full-stack recreation. No audio
+or model artifact is uploaded.
 Verify these properties in the actual Coolify deployment before configuring
 speech. Coolify v4.7.13's official
 [application parser](https://github.com/coollabsio/coolify/blob/v4.7.13/bootstrap/helpers/parsers.php#L1773)
 skips generated networks when a service supplies `network_mode`; both
-model and proxy use this supported Compose override. Existing OMB, edge and
-cloudflared resource networking stays intact. Do not start or modify a
-production workload just to run a smoke test.
+model and proxy use this supported Compose override. The parser also tags
+each buildable service by the deployed commit; the
+[deployment job](https://github.com/coollabsio/coolify/blob/v4.7.13/app/Jobs/ApplicationDeploymentJob.php#L1034)
+stops old containers and starts the full Compose stack. A targeted app-only
+recreation is not sufficient to reattach a namespace-sharing proxy; use the
+ordinary full Coolify application deploy/redeploy, not an isolated OMB
+container replacement. Existing OMB, edge and cloudflared resource networking
+stays intact. Do not start or modify a production workload just to run a
+smoke test.
 
 Rollback **voice only**: restore the prior workspace TTS descriptor and any
 deliberately changed bot voice settings through the existing admin settings

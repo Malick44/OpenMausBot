@@ -4,6 +4,8 @@ import json
 import os
 from pathlib import Path
 import threading
+import tempfile
+import stat
 import time
 import unittest
 from concurrent.futures import ThreadPoolExecutor
@@ -13,7 +15,7 @@ import wave
 
 import numpy as np
 
-from server import Engine, InvalidInput, RateLimiter, Service, parse_input
+from server import Engine, InvalidInput, RateLimiter, Service, check_unix_health, parse_input, prepare_socket, unix_service
 
 
 def body(**overrides):
@@ -105,6 +107,39 @@ class ServiceTest(unittest.TestCase):
         self.assertEqual(parse_input(body(input="Bonjour", voice="F1-fr")), ("Bonjour", "F1", "fr"))
         with self.assertRaises(InvalidInput):
             parse_input(body(voice="../F1"))
+
+
+class UnixServiceTest(unittest.TestCase):
+    def test_socket_transport_and_safe_recreate(self):
+        with tempfile.TemporaryDirectory() as temp:
+            path = Path(temp) / "speech.sock"
+            path.write_text("not a socket")
+            with self.assertRaises(RuntimeError):
+                prepare_socket(path)
+            self.assertEqual(path.read_text(), "not a socket")
+            path.unlink()
+            service = unix_service(path, StubEngine())
+            thread = threading.Thread(target=service.serve_forever, daemon=True)
+            thread.start()
+            try:
+                self.assertTrue(stat.S_ISSOCK(path.lstat().st_mode))
+                self.assertEqual(stat.S_IMODE(path.lstat().st_mode), 0o600)
+                self.assertTrue(check_unix_health(path))
+                with self.assertRaises(RuntimeError):
+                    prepare_socket(path)
+            finally:
+                service.shutdown()
+                service.server_close()
+                thread.join(4)
+            restarted = unix_service(path, StubEngine())
+            restarted_thread = threading.Thread(target=restarted.serve_forever, daemon=True)
+            restarted_thread.start()
+            try:
+                self.assertTrue(check_unix_health(path))
+            finally:
+                restarted.shutdown()
+                restarted.server_close()
+                restarted_thread.join(4)
 
 
 @unittest.skipUnless(os.environ.get("SUPERTONIC_TEST_ASSETS"), "pinned model not supplied")

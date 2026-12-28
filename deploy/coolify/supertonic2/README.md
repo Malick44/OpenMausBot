@@ -14,20 +14,24 @@ focus, or touch). It doesn't require a mic or an external voice provider.
 1. Deploy through Coolify from the reviewed branch/commit using
    `docker-compose.coolify.yaml`. Keep all prior settings, volumes, tunnel,
    sandbox, and host protections; do not publish a Supertonic port or domain.
-2. Verify the actual Supertonic container has **only** the internal
-   `supertonic-private` network and no port bindings, mounts carrying user/bot
-   data, or public route. OMB also retains its existing default network.
-   The internal DNS/service name is `supertonic`. An unexpected Coolify-injected
-   external network is a rollout blocker, not permission to expose it.
+2. Verify the actual model container uses `network_mode: none`, only loopback
+   exists in its network namespace, it has no TCP listener or port bindings,
+   and its sole non-tmpfs mount is the dedicated 1 MiB tmpfs Unix socket volume.
+   The proxy uses `network_mode: service:omb`, shares only the OMB network
+   namespace, binds strictly to `127.0.0.1:8701`, and mounts the same socket
+   read-only. The model and proxy both run as UID/GID 65532, socket mode 0600,
+   directory mode 0700. No public edge listener, tunnel route, or OMB app-data
+   mount was added. Any injected network on the model, incorrect proxy
+   namespace, extra mount, or non-loopback listener blocks rollout.
 3. In the workspace voice settings choose **Chatterbox (local server)** (the
    existing generic OpenAI-compatible adapter). Server address:
-   `http://supertonic:8701`; model: `supertonic-2`. Pick **Supertonic 2 ·
+   `http://127.0.0.1:8701`; model: `supertonic-2`. Pick **Supertonic 2 ·
    M1 · English · AI-generated voice** (`M1-en`) for the workspace default. The v0.1.223
    configuration accepts this HTTP address, and the adapter uses the configured
    service directly without extra API keys. The equivalent existing admin
    configuration fields are:
    ```json
-   {"tts":{"provider":"chatterbox","baseUrl":"http://supertonic:8701","model":"supertonic-2","voice":"M1-en","everyReply":false}}
+   {"tts":{"provider":"chatterbox","baseUrl":"http://127.0.0.1:8701","model":"supertonic-2","voice":"M1-en","everyReply":false}}
    ```
    Use the ordinary authenticated admin settings/route and a partial update, not
    replacing the whole configuration. Preserve existing keys. Do not change
@@ -53,8 +57,12 @@ focus, or touch). It doesn't require a mic or an external voice provider.
   (about 267 MB, including all ten voices); no model download or network
   request is done by the inference process. The root filesystem is read-only;
   it runs as nonroot, all capabilities dropped, no data volumes, 1.5 CPU and
-  2 GiB RAM/swap cap, and an internal-only bridge. No request text, URL, or
-  audio is logged/cached/saved by the sidecar. WAV is returned in memory with
+  2 GiB RAM/swap cap, and no network interface except loopback. No request
+  text, URL, or audio is logged/cached/saved by the model. The tiny separate
+  Caddy proxy (0.25 CPU, 128 MiB memory, cap-drop ALL, nonroot, read-only) only
+  listens within OMB's network namespace and forwards allowed methods/paths
+  over the dedicated Unix socket; no body logging or runtime external request.
+  WAV is returned in memory with
   `Cache-Control: no-store`.
 - The existing authenticated OMB routes prepare/redact/split Markdown and
   speak each block. Sidecar validates a 500-character request cap, fixed
@@ -70,7 +78,7 @@ focus, or touch). It doesn't require a mic or an external voice provider.
   inference service.
 - The existing `.github/workflows/coolify-track-release.yml` only changes
   pinned `openmausbot:vX.Y.Z` occurrences in the Compose file and commits the
-  pin. This feature's service, assets and internal network therefore persist
+  pin. This feature's services, assets and socket volume therefore persist
   across normal upgrades without using a stale fork renderer. Review upstream
   TTS compatibility on subsequent upgrades; do not assume forever.
 
@@ -99,24 +107,28 @@ python -m venv /tmp/omb-tts-test
 SUPERTONIC_TEST_ASSETS=/tmp/omb-tts-assets /tmp/omb-tts-test/bin/python -m unittest -v test_server.py
 ```
 
-For an isolated Linux container smoke test, build this directory and run only
-this image with an explicitly separate disposable container/network and no
-published port. Use the same read-only, nonroot, 1.5 CPU, 2 GiB, dropped
-capabilities and no-new-privileges limits as Compose. For this single-container
-test set `--network none` and call the service via loopback from inside the
-container. Check `/health`, `/v1/audio/voices`, then POST only a synthetic
-English or French sentence to `/v1/audio/speech`. Validate HTTP 200, WAV header,
-sample rate, frame count and nonzero amplitude. Verify container memory and
-startup on the actual architecture, and inspect actual Coolify network/port
-isolation separately before touching workspace voice configuration. Do not
-start or modify any production workload just to run this test.
+The feature-branch GitHub Actions Linux fixture builds both pinned container
+images and runs the real model/proxy Compose definitions against synthetic
+app and neighboring containers, with no user data or host port. It verifies
+the exact network mode, permissions and limits; only loopback in the model,
+no TCP listener, mode-0600 socket, loopback-only access from the fake OMB
+namespace (rejects neighboring network peers), real private WAV playback
+through the proxy, 50 voices, recovery after model restart and reattachment
+when the OMB container is recreated. No audio or model artifact is uploaded.
+Verify these properties in the actual Coolify deployment before configuring
+speech. Coolify v4.7.13's official
+[application parser](https://github.com/coollabsio/coolify/blob/v4.7.13/bootstrap/helpers/parsers.php#L1773)
+skips generated networks when a service supplies `network_mode`; both
+model and proxy use this supported Compose override. Existing OMB, edge and
+cloudflared resource networking stays intact. Do not start or modify a
+production workload just to run a smoke test.
 
 Rollback **voice only**: restore the prior workspace TTS descriptor and any
 deliberately changed bot voice settings through the existing admin settings
 (first, to prevent requests to an unavailable model). Leave credentials,
 hearing settings and saved conversations unchanged. If the sidecar needs
-removal, revert only the feature commit (private service, additional OMB
-network, and build files) and redeploy via Coolify; preserve any later base
+removal, revert only the feature commits (private services, socket volume, and build
+files) and redeploy via Coolify; preserve any later base
 image version bump. Do not roll back the whole app to an older base image,
 remove volumes, change tunnel rules, or prune data. Confirm the prior dashboard
 and protected services are still up and that no new host port exists.

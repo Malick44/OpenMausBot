@@ -6,7 +6,8 @@ RUN python fetch_assets.py /assets
 
 FROM python:3.11-slim-bookworm@sha256:239247b4474bd06f64928957080b8b3f0e6b889288c1d1c9cbe77ad489628254
 ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
-    OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 HOME=/tmp
+    OMP_NUM_THREADS=2 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 HOME=/tmp \
+    SUPERTONIC_SOCKET=/run/supertonic/speech.sock
 WORKDIR /opt/supertonic
 COPY requirements-linux.lock .
 RUN pip install --no-cache-dir --only-binary=:all: --require-hashes -r requirements-linux.lock \

@@ -1,10 +1,14 @@
 """Private OpenAI-compatible, local-only Supertonic 2 inference service."""
 import io
+import errno
+import http.client
 import json
 import os
 from pathlib import Path
 import re
 import socket
+import socketserver
+import stat
 import threading
 import time
 import unicodedata
@@ -267,12 +271,90 @@ class Handler(BaseHTTPRequestHandler):
             self.server.jobs.release()
 
 
+class UnixService(Service):
+    address_family = socket.AF_UNIX
+
+    def server_bind(self):
+        socketserver.TCPServer.server_bind(self)
+        self.server_name = "supertonic-local"
+        self.server_port = 0
+
+
+class UnixHTTPConnection(http.client.HTTPConnection):
+    def __init__(self, path, timeout=4):
+        super().__init__("localhost", timeout=timeout)
+        self.path = str(path)
+
+    def connect(self):
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.path)
+        except BaseException:
+            sock.close()
+            raise
+        self.sock = sock
+
+
+def check_unix_health(path):
+    connection = UnixHTTPConnection(path)
+    try:
+        connection.request("GET", "/health")
+        response = connection.getresponse()
+        return response.status == 200 and json.load(response) == {"app": MODEL, "ready": True}
+    finally:
+        connection.close()
+
+
+def prepare_socket(path):
+    if not path.parent.is_dir():
+        raise RuntimeError("Speech socket directory must exist.")
+    try:
+        mode = path.lstat().st_mode
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(mode):
+        raise RuntimeError("Refusing to replace a path that is not a socket.")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(1)
+        try:
+            probe.connect(str(path))
+        except OSError as error:
+            if error.errno not in (errno.ECONNREFUSED, errno.ENOENT):
+                raise
+        else:
+            raise RuntimeError("Speech socket is already serving.")
+    path.unlink(missing_ok=True)
+
+
+def unix_service(path, engine):
+    prepare_socket(path)
+    previous_umask = os.umask(0o177)
+    try:
+        service = UnixService(str(path), engine)
+    finally:
+        os.umask(previous_umask)
+    os.chmod(path, 0o600)
+    return service
+
+
 def main():
     root = Path(os.environ.get("SUPERTONIC_ASSETS", "/opt/supertonic/assets"))
     engine = Engine(root)
-    address = (os.environ.get("SUPERTONIC_BIND", "0.0.0.0"), int(os.environ.get("SUPERTONIC_PORT", "8701")))
-    print("Supertonic 2 ready (CPU, local only)", flush=True)
-    Service(address, engine).serve_forever()
+    location = os.environ.get("SUPERTONIC_SOCKET")
+    if location:
+        path = Path(location)
+        service = unix_service(path, engine)
+        try:
+            print("Supertonic 2 ready (CPU, unix socket only)", flush=True)
+            with service:
+                service.serve_forever()
+        finally:
+            path.unlink(missing_ok=True)
+    else:
+        address = (os.environ.get("SUPERTONIC_BIND", "127.0.0.1"), int(os.environ.get("SUPERTONIC_PORT", "8701")))
+        print("Supertonic 2 ready (CPU, local fixture)", flush=True)
+        Service(address, engine).serve_forever()
 
 
 if __name__ == "__main__":

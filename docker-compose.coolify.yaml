@@ -16,6 +16,9 @@ services:
   omb:
     init: true
     shm_size: 512m
+    networks:
+      - default
+      - supertonic-private
     # Vendor's named profiles support unprivileged bubblewrap; no extra capabilities.
     security_opt:
       # Coolify runs Compose in its helper, so use the identical checked-in profile.
@@ -51,6 +54,33 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 5
+
+  # Local speech only. The app reaches this private service through its existing
+  # authenticated TTS route; no host port, tunnel route, data volume or internet egress.
+  supertonic:
+    build:
+      context: ./deploy/coolify/supertonic2
+    init: true
+    restart: unless-stopped
+    networks:
+      - supertonic-private
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.5
+    mem_limit: 2g
+    memswap_limit: 2g
+    pids_limit: 64
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,urllib.request; assert json.load(urllib.request.urlopen('http://127.0.0.1:8701/health', timeout=4)) == {'app':'supertonic-2','ready':True}"]
+      interval: 30s
+      timeout: 5s
+      start_period: 90s
+      retries: 3
 
   edge:
     build:
@@ -90,3 +120,7 @@ volumes:
       type: tmpfs
       device: tmpfs
       o: mode=1777,size=1m
+
+networks:
+  supertonic-private:
+    internal: true

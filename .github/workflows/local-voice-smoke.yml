@@ -38,6 +38,7 @@ jobs:
       - name: Real local speech through authenticated application route
         run: bash deploy/coolify/whisper-local/smoke.sh
       - name: Export tested source-only Linux artifacts
+        if: ${{ hashFiles('deploy/coolify/local-voice/prebuilt/app.tar.gz') == '' }}
         run: |
           set -euo pipefail
           mkdir -p /tmp/local-voice-artifacts/app /tmp/local-voice-artifacts/worker
@@ -56,6 +57,7 @@ jobs:
           sha256sum deploy/coolify/local-voice/local-voice.patch | cut -d' ' -f1 > /tmp/local-voice-artifacts/output/PATCH_SHA256
           ls -lh /tmp/local-voice-artifacts/output
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ hashFiles('deploy/coolify/local-voice/prebuilt/app.tar.gz') == '' }}
         with:
           name: local-voice-tested-linux-artifacts
           path: /tmp/local-voice-artifacts/output/

@@ -1,27 +1,6 @@
-# Build the local voice changes against exactly the source tag of the base image.
-# This also makes a future upstream bump fail closed when the patch stops applying.
 ARG BASE_IMAGE=ghcr.io/milind-soni/openmausbot:v0.1.223
-FROM node:24-bookworm-slim AS voice-build
-ARG BASE_IMAGE
-RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates && rm -rf /var/lib/apt/lists/* \
- && npm install -g pnpm@10.33.0
-WORKDIR /src
-COPY local-voice.patch /tmp/local-voice.patch
-RUN set -eu; tag="${BASE_IMAGE##*:}"; echo "$tag" | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$'; \
- git init -q; git remote add origin https://github.com/milind-soni/OpenMausBot.git; \
- git fetch --depth 1 origin "refs/tags/$tag"; git checkout --detach FETCH_HEAD; \
- git apply --check /tmp/local-voice.patch; git apply /tmp/local-voice.patch
-ENV ELECTRON_SKIP_BINARY_DOWNLOAD=1
-RUN pnpm install --frozen-lockfile
-RUN pnpm exec vitest run server/routes/tts.test.ts src/lib/speech.test.ts src/lib/fish-speech.test.ts src/lib/call-mode.test.ts src/lib/tts/index.test.ts src/components/CallView.*test.ts src/components/GroupCallView.header.test.ts src/components/TurnsCallBar.test.ts
-RUN pnpm typecheck
-RUN pnpm build:server && NODE_OPTIONS=--max-old-space-size=4096 pnpm exec vite build
-
 FROM ${BASE_IMAGE}
 USER root
-RUN rm -rf /app/dist /app/dist-server
-COPY --from=voice-build --chown=maus:maus /src/dist /app/dist
-COPY --from=voice-build --chown=maus:maus /src/dist-server /app/dist-server
 ARG ENGINES="@anthropic-ai/claude-code @openai/codex"
 RUN if [ -n "$ENGINES" ]; then npm install -g $ENGINES; fi
 # Grok Build from xAI's own installer, pinned and installed the same way as
@@ -37,4 +16,16 @@ RUN if [ -n "$GROK_VERSION" ]; then \
       && HOME=/tmp/grok-install grok --version | grep -qF "grok $GROK_VERSION " \
       && rm -rf /tmp/grok-install; \
     fi
+# No source build, compiler, TypeScript, or Vite runs on the production VPS.
+ARG BASE_IMAGE
+COPY prebuilt/app.tar.gz prebuilt/app.sha256 prebuilt/UPSTREAM_TAG prebuilt/PATCH_SHA256 /tmp/voice-prebuilt/
+COPY local-voice.patch /tmp/voice-prebuilt/local-voice.patch
+RUN set -eu; cd /tmp/voice-prebuilt; \
+    test "$(cat UPSTREAM_TAG)" = "${BASE_IMAGE##*:}"; \
+    test "$(sha256sum local-voice.patch | cut -d' ' -f1)" = "$(cat PATCH_SHA256)"; \
+    sha256sum -c app.sha256; \
+    rm -rf /app/dist /app/dist-server; \
+    tar --no-same-owner -xzf app.tar.gz -C /app; \
+    chown -R maus:maus /app/dist /app/dist-server; \
+    rm -rf /tmp/voice-prebuilt
 USER maus

@@ -58,7 +58,14 @@ jobs:
           # The private voice patch is built from the same upstream tag.
           # Never promote an incompatible source/image pair to production.
           if [ -f deploy/coolify/local-voice/local-voice.patch ]; then
-            docker build --target voice-build --build-arg "BASE_IMAGE=ghcr.io/milind-soni/openmausbot:$latest" deploy/coolify/local-voice
+            docker build --file deploy/coolify/local-voice/Dockerfile.build --target voice-build --build-arg "BASE_IMAGE=ghcr.io/milind-soni/openmausbot:$latest" -t omb-voice-upgrade:builder deploy/coolify/local-voice
+            bash deploy/coolify/local-voice/export-app.sh omb-voice-upgrade:builder /src "$latest"
+            docker build --build-arg "BASE_IMAGE=ghcr.io/milind-soni/openmausbot:$latest" --build-arg ENGINES= --build-arg GROK_VERSION= -t omb-local-voice:smoke deploy/coolify/local-voice
+            docker build -t omb-whisper-local:smoke deploy/coolify/whisper-local
+            docker build -t omb-local-voice-proxy:smoke deploy/coolify/supertonic2-proxy
+            sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+            bash deploy/coolify/whisper-local/smoke.sh
+            git add -f deploy/coolify/local-voice/prebuilt
           fi
           sed -i "s|openmausbot:${current}|openmausbot:${latest}|g" "$file"
           git config user.name "github-actions[bot]"

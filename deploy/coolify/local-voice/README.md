@@ -19,11 +19,15 @@ a loopback proxy at 127.0.0.1:8702, and only that proxy and the worker mount
 the private Unix socket. One bounded inference at a time; the public route
 uses existing authentication. No external ASR fallback. Calls stop when the
 page is hidden, and local recognition never approves requests: a pending
-approval closes the call and returns to its chat card. No group call in this pilot.
+approval suspends or closes the call and returns to its chat card. No group call in this pilot.
 
-Build against the exact upstream tag from BASE_IMAGE; the checked-in patch is
-generated from the application source changes. The release-tracking workflow
-checks the patched source build before bumping the tag. A new upstream release
+Build against the exact upstream tag from BASE_IMAGE. The checked-in patch is
+applied and tested in the off-server Dockerfile.build. The production Dockerfile
+only unpacks the source-only Linux archive and verifies its SHA-256, patch hash
+and upstream tag. The Whisper runtime likewise uses the tested precompiled Linux
+binary; it downloads and verifies only the public model weights, never compiles.
+The release-tracking workflow builds and tests the next app archive on its
+runner before committing the new archive and base tag. A new upstream release
 that breaks the patch will not redeploy automatically; resolve and retest the
 patch, never silently replace it with an unpatched server.
 Rollback through Coolify to the previous known working commit (30da104)

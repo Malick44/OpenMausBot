@@ -58,6 +58,17 @@ def clean_text(text):
     return text[:MAX_TEXT]
 
 
+def audio_context(data):
+    # Called after strict PCM validation. Keep full context for longer turns.
+    # Whisper audio context units are 20 ms. Leave at least ~2.5 seconds
+    # of headroom for VAD boundary/padding and round up to 64 frames.
+    samples = (len(data) - 44) // 2
+    if samples > SAMPLE_RATE * 12:
+        return 0
+    frames = (samples * 50 + SAMPLE_RATE - 1) // SAMPLE_RATE
+    return max(512, ((frames + 128 + 63) // 64) * 64)
+
+
 def transcribe(data):
     if not validate_wav(data):
         return ""
@@ -68,7 +79,7 @@ def transcribe(data):
         wav.write_bytes(data)
         subprocess.run(
             [str(ROOT / "whisper-cli"), "-m", str(ROOT / "base.bin"),
-             "-f", str(wav), "-l", "auto", "-t", "2", "-ng", "-np",
+             "-f", str(wav), "-l", "auto", "-t", "2", "-ac", str(audio_context(data)), "-ng", "-np",
              "-nt", "-nf", "-otxt", "-of", str(out), "--vad",
              "-vm", str(ROOT / "silero.bin"), "-vt", "0.5"],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,

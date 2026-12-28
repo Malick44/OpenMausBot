@@ -30,6 +30,13 @@ class WorkerTests(unittest.TestCase):
         self.assertEqual(server.clean_text("[BLANK_AUDIO]"), "")
         self.assertEqual(server.clean_text(" hello   world "), "hello world")
 
+    def test_short_context_bounds(self):
+        self.assertEqual(server.audio_context(clip(seconds=2)), 512)
+        self.assertEqual(server.audio_context(clip(seconds=5)), 512)
+        self.assertEqual(server.audio_context(clip(seconds=12)), 768)
+        self.assertEqual(server.audio_context(clip(seconds=12.1)), 0)
+        self.assertEqual(server.audio_context(clip(seconds=60)), 0)
+
     def test_socket_and_capacity(self):
         entered = threading.Event()
         proceed = threading.Event()

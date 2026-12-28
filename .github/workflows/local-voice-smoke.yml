@@ -30,7 +30,11 @@ jobs:
           sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
       - name: Build local inference and loopback proxy
         run: |
-          docker build --platform linux/amd64 -t omb-whisper-local:smoke deploy/coolify/whisper-local
+          if test -f deploy/coolify/whisper-local/prebuilt/PATCH_SHA256; then
+            docker build --platform linux/amd64 -t omb-whisper-local:smoke deploy/coolify/whisper-local
+          else
+            docker build --platform linux/amd64 -f deploy/coolify/whisper-local/Dockerfile.build -t omb-whisper-local:smoke deploy/coolify/whisper-local
+          fi
           docker build --platform linux/amd64 -t omb-local-voice-proxy:smoke deploy/coolify/supertonic2-proxy
       - name: Build exact upstream app with local voice changes
         run: |
@@ -61,5 +65,26 @@ jobs:
         with:
           name: local-voice-tested-linux-artifacts
           path: /tmp/local-voice-artifacts/output/
+          compression-level: 0
+          retention-days: 7
+
+      - name: Export tested speed worker when packaging is pending
+        if: ${{ hashFiles('deploy/coolify/whisper-local/prebuilt/PATCH_SHA256') == '' }}
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/voice-speed/worker /tmp/voice-speed/output
+          worker=$(docker create omb-whisper-local:smoke)
+          trap 'docker rm -f "$worker" >/dev/null 2>&1 || true' EXIT
+          docker cp "$worker:/opt/whisper/whisper-cli" /tmp/voice-speed/worker/whisper-cli
+          docker cp "$worker:/opt/whisper/WHISPER-CPP-LICENSE" /tmp/voice-speed/worker/WHISPER-CPP-LICENSE
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C /tmp/voice-speed/worker -cf - whisper-cli WHISPER-CPP-LICENSE | gzip -n > /tmp/voice-speed/output/whisper.tar.gz
+          (cd /tmp/voice-speed/output && sha256sum whisper.tar.gz > whisper.sha256 && cat whisper.sha256)
+          (cd deploy/coolify/whisper-local && sha256sum whisper-speed.patch) > /tmp/voice-speed/output/PATCH_SHA256
+          printf '%s\n' "$GITHUB_SHA" > /tmp/voice-speed/output/CI_COMMIT
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: ${{ hashFiles('deploy/coolify/whisper-local/prebuilt/PATCH_SHA256') == '' }}
+        with:
+          name: voice-speed-tested-linux
+          path: /tmp/voice-speed/output/
           compression-level: 0
           retention-days: 7

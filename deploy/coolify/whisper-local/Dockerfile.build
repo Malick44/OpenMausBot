@@ -1,10 +1,12 @@
 FROM debian:bookworm-slim AS build
 RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl git cmake g++ make && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY whisper-speed.patch /tmp/whisper-speed.patch
 # Pin whisper.cpp v1.9.6 to its resolved commit, not a moving tag.
 RUN git init && git remote add origin https://github.com/ggml-org/whisper.cpp.git \
  && git fetch --depth=1 origin 96ec4d9823e9d0211944172da35f9f29134af990 \
  && git checkout --detach FETCH_HEAD \
+ && git apply --check /tmp/whisper-speed.patch && git apply /tmp/whisper-speed.patch \
  && cmake -B build -DCMAKE_BUILD_TYPE=Release -DBUILD_SHARED_LIBS=OFF -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DWHISPER_BUILD_TESTS=OFF -DWHISPER_BUILD_SERVER=OFF \
  && cmake --build build --target whisper-cli -j2
 RUN mkdir /assets && curl --fail --location --retry 3 -o /assets/base.bin https://huggingface.co/ggerganov/whisper.cpp/resolve/c521a4b02f422512d734391fdf08bb08c0862f68/ggml-base-q5_1.bin \

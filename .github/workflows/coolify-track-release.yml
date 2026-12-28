@@ -55,6 +55,11 @@ jobs:
             echo "Image ghcr.io/milind-soni/openmausbot:$latest not available yet (HTTP $code); will retry next run."
             exit 0
           fi
+          # The private voice patch is built from the same upstream tag.
+          # Never promote an incompatible source/image pair to production.
+          if [ -f deploy/coolify/local-voice/local-voice.patch ]; then
+            docker build --target voice-build --build-arg "BASE_IMAGE=ghcr.io/milind-soni/openmausbot:$latest" deploy/coolify/local-voice
+          fi
           sed -i "s|openmausbot:${current}|openmausbot:${latest}|g" "$file"
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"

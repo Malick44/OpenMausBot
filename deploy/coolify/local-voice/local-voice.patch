@@ -1,0 +1,741 @@
+diff --git a/server/routes/tts.test.ts b/server/routes/tts.test.ts
+index a8a0367..5a3abb3 100644
+--- a/server/routes/tts.test.ts
++++ b/server/routes/tts.test.ts
+@@ -102,6 +102,26 @@ describe("transcribe route", () => {
+   const upload = (bytes: Buffer, type = "audio/wav") =>
+     Object.assign(Readable.from([bytes]), { headers: { "content-type": type, "content-length": String(bytes.byteLength) } }) as never;
+ 
++  it("only uses the private Whisper worker when enabled even if a cloud key is configured", async () => {
++    vi.stubEnv("OMB_LOCAL_WHISPER", "1");
++    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ text: "local result" }), { status: 200 }));
++    vi.stubGlobal("fetch", fetchMock);
++    const { answers } = await call("POST", "/api/tts/transcribe", {}, withKey, upload(Buffer.alloc(100)));
++    expect(answers).toEqual([[200, { text: "local result" }]]);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++    expect((fetchMock.mock.calls[0] as unknown[])[0]).toBe("http://127.0.0.1:8702/transcribe");
++    expect((fetchMock.mock.calls[0] as unknown[])[1]).toMatchObject({ redirect: "error" });
++  });
++
++  it("does not send audio externally after local failure", async () => {
++    vi.stubEnv("OMB_LOCAL_WHISPER", "1");
++    const fetchMock = vi.fn(async () => { throw new Error("unavailable"); });
++    vi.stubGlobal("fetch", fetchMock);
++    const { answers } = await call("POST", "/api/tts/transcribe", {}, withKey, upload(Buffer.alloc(100)));
++    expect(answers[0]![0]).toBe(503);
++    expect(fetchMock).toHaveBeenCalledTimes(1);
++  });
++
+   it("refuses anything but WAV audio", async () => {
+     const { answers } = await call("POST", "/api/tts/transcribe", {}, withKey, upload(Buffer.from("x"), "application/json"));
+     expect(answers).toEqual([[400, { error: "content-type must be audio/wav" }]]);
+diff --git a/server/routes/tts.ts b/server/routes/tts.ts
+index d176579..b4ce219 100644
+--- a/server/routes/tts.ts
++++ b/server/routes/tts.ts
+@@ -9,6 +9,8 @@ import { oggOpusFits, oggOpusWav, UnreadableRecording } from "../tts/ogg-opus.ts
+ import { redactSecretsInText } from "../redact.ts";
+ import { voiceFailure } from "../tts/errors.ts";
+ import * as tts from "../tts/index.ts";
++import { LOCAL_ASR_MAX_BYTES, LocalAsrError, localAsrEnabled, localTranscribe } from "../tts/local-whisper.ts";
++import type { Recording } from "../tts/hearing.ts";
+ import { toUtterances, VOICE_FIRST_BLOCK_MAX_CHARS } from "../tts/speech-text.ts";
+ import { userError, userErrorFields } from "../user-errors.ts";
+ import { PASS, type RouteHandler } from "./table.ts";
+@@ -102,7 +104,21 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
+         req.resume();
+         return json(res, 400, { error: "content-type must be audio/wav" });
+       }
+-      const provider = hearing(cfg);
++      // A local call must never fall back to an externally hosted recognizer.
++      // The separately authorized native voice-memo endpoint remains unchanged.
++      const local = !memo && localAsrEnabled();
++      const compressedMaxSeconds = local ? 60 : COMPRESSED_MAX_SECONDS;
++      const provider = local ? {
++        error: undefined,
++        name: "local-whisper",
++        maxBytes: LOCAL_ASR_MAX_BYTES,
++        stillSelected: () => localAsrEnabled(),
++        async transcribe(recording: Recording, signal: AbortSignal) {
++          const wav = recording.mime === "audio/ogg" ? await recording.unpack() : recording.bytes;
++          signal.throwIfAborted();
++          return localTranscribe(wav, signal);
++        },
++      } : hearing(cfg);
+       if (provider.error) {
+         req.resume();
+         return json(res, 409, userError(provider.error));
+@@ -142,21 +158,22 @@ export function createTtsRoutes(deps: TtsRouteDeps): RouteHandler {
+         if (!wav || wav.format !== 1 || wav.bitsPerSample !== 16) return json(res, 400, { error: "invalid_pcm_wav" });
+       }
+       if (compressed) {
+-        const fits = oggOpusFits(audio, COMPRESSED_MAX_SECONDS);
++        const fits = oggOpusFits(audio, compressedMaxSeconds);
+         if (fits === undefined) return json(res, 400, { error: "invalid_ogg_opus" });
+-        if (!fits) return json(res, 413, { error: `audio exceeds ${COMPRESSED_MAX_SECONDS} seconds` });
++        if (!fits) return json(res, 413, { error: `audio exceeds ${compressedMaxSeconds} seconds` });
+       }
+       const controller = new AbortController();
+       const cancel = () => { if (!res.writableEnded) controller.abort(); };
+       res.on("close", cancel);
+       try {
+         const text = await provider.transcribe(compressed
+-          ? { mime: "audio/ogg", bytes: audio, unpack: () => oggOpusWav(audio, COMPRESSED_MAX_SECONDS, controller.signal) }
++          ? { mime: "audio/ogg", bytes: audio, unpack: () => oggOpusWav(audio, compressedMaxSeconds, controller.signal) }
+           : { mime: "audio/wav", bytes: audio }, controller.signal);
+         if (controller.signal.aborted) return;
+         return json(res, 200, { text });
+       } catch (e) {
+         if (controller.signal.aborted) return;
++        if (e instanceof LocalAsrError) return json(res, e.status, { error: e.message });
+         if (e instanceof UnreadableRecording) return json(res, 400, { error: "invalid_ogg_opus" });
+         const failure = voiceFailure(e);
+         if (failure) return json(res, failure.status, failure.body);
+diff --git a/server/tts/index.ts b/server/tts/index.ts
+index 332cdfe..c23b2c1 100644
+--- a/server/tts/index.ts
++++ b/server/tts/index.ts
+@@ -1,4 +1,5 @@
+ import type { AppConfig } from "../config.ts";
++import { localAsrEnabled } from "./local-whisper.ts";
+ import { voiceCredential } from "../included-services.ts";
+ import { connectionKey } from "../media-connections.ts";
+ import * as chatterbox from "./chatterbox.ts";
+@@ -133,6 +134,7 @@ export function describeVoice(cfg: AppConfig) {
+     ...(cfg.tts?.everyReply ? { everyReply: true as const } : {}),
+     ...(cfg.tts?.playbackRate !== undefined ? { playbackRate: cfg.tts.playbackRate } : {}),
+     ...(cfg.tts?.callPauseMs !== undefined ? { callPauseMs: cfg.tts.callPauseMs } : {}),
++    ...(localAsrEnabled() ? { localAsr: true as const } : {}),
+     ...(cfg.tts?.hearWith === "elevenlabs" ? { hearWith: "elevenlabs" as const } : {}),
+     ...(cfg.tts?.hearLanguage ? { hearLanguage: cfg.tts.hearLanguage } : {}),
+   };
+diff --git a/server/tts/local-whisper.ts b/server/tts/local-whisper.ts
+new file mode 100644
+index 0000000..7e5efda
+--- /dev/null
++++ b/server/tts/local-whisper.ts
+@@ -0,0 +1,41 @@
++// Operator-enabled local-only speech recognition. Fixed loopback address, no
++// caller-controlled URL, credential, language, model, or external fallback.
++export const LOCAL_ASR_MAX_BYTES = 44 + 16_000 * 2 * 60;
++export const localAsrEnabled = (env: NodeJS.ProcessEnv = process.env): boolean => env.OMB_LOCAL_WHISPER === "1";
++
++export class LocalAsrError extends Error {
++  readonly status: number;
++  constructor(status: number, message: string) {
++    super(message);
++    this.status = status;
++  }
++}
++
++export async function localTranscribe(audio: Uint8Array, signal: AbortSignal): Promise<string> {
++  if (audio.byteLength <= 44 || audio.byteLength > LOCAL_ASR_MAX_BYTES) {
++    throw new LocalAsrError(413, "Local speech clips must be at most 60 seconds.");
++  }
++  let response: Response;
++  try {
++    response = await fetch("http://127.0.0.1:8702/transcribe", {
++      method: "POST",
++      headers: { "content-type": "audio/wav", "content-length": String(audio.byteLength) },
++      body: Buffer.from(audio),
++      redirect: "error",
++      signal: AbortSignal.any([signal, AbortSignal.timeout(58_000)]),
++    });
++  } catch {
++    throw new LocalAsrError(503, "Local speech recognition is unavailable. Please try again.");
++  }
++  if (!response.ok) {
++    const status = [400, 413, 429, 503].includes(response.status) ? response.status : 503;
++    throw new LocalAsrError(status, status === 429 ? "Local speech recognition is busy. Please try again."
++      : status === 400 || status === 413 ? "The local speech clip is invalid or too long."
++      : "Local speech recognition is unavailable. Please try again.");
++  }
++  const body = await response.json().catch(() => null) as { text?: unknown } | null;
++  if (!body || typeof body.text !== "string" || body.text.length > 8_000) {
++    throw new LocalAsrError(503, "Local speech recognition returned an invalid result.");
++  }
++  return body.text.trim();
++}
+diff --git a/src/components/CallView.journeys.test.ts b/src/components/CallView.journeys.test.ts
+index 97a8060..1125ac7 100644
+--- a/src/components/CallView.journeys.test.ts
++++ b/src/components/CallView.journeys.test.ts
+@@ -243,6 +243,24 @@ afterEach(() => {
+   vi.unstubAllGlobals();
+ });
+ 
++describe("local voice calls in a paired browser", () => {
++  it("uses Take turns instead of asking for a paid realtime key", () => {
++    vi.stubGlobal("isSecureContext", true);
++    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia } });
++    vi.stubGlobal("AudioContext", class { async resume() {} async close() {} });
++    chat({ ...SERVER, tts: { ...SERVER!.tts!, localAsr: true } } as AppState["config"]);
++    expect(callButton()?.getAttribute("aria-label")).toBe("Call Ada");
++    press(container.querySelector('[aria-label="Call mode"]'));
++    const [turns] = menuItems();
++    expect(turns?.textContent).toContain("Speech is recognized privately on your server");
++    expect(turns?.hasAttribute("aria-disabled")).toBe(false);
++    press(turns ?? null);
++    expect(currentCall()).toBe("ada");
++    expect(requests.filter(({ path }) => path === "/api/live/session")).toEqual([]);
++    endCall("ada");
++  });
++});
++
+ describe("calling a bot off the Mac", () => {
+   it("in a browser on the person's Cloud, the first visit's call button is a Live call that points to API keys, then calls once a key is saved", async () => {
+     expect(callMode()).toBeNull();
+diff --git a/src/components/CallView.tsx b/src/components/CallView.tsx
+index e049619..c3b07c0 100644
+--- a/src/components/CallView.tsx
++++ b/src/components/CallView.tsx
+@@ -30,7 +30,7 @@ import { callStarted } from "@/lib/product-events";
+ import { useDesktopCapabilities } from "./DesktopCapabilities";
+ import { callCapabilityHelp, turnsNeedNewerApp, type CallCapabilityHelp } from "@/lib/call-capability";
+ import { onCallStartRequest } from "@/lib/call-start-request";
+-import { callSpeechEndFix, callSpeechEndNote, listenKeyId, missingListenKey, speechBridge, speechCapabilities } from "@/lib/speech";
++import { callSpeechEndFix, callSpeechEndNote, listenKeyId, localSpeechChosen, missingListenKey, speechBridge, speechCapabilities } from "@/lib/speech";
+ import { callPauseMs } from "../../shared/live-call";
+ import { openKeySettings } from "./keys/key-focus";
+ import { MeetingVoices } from "./MeetingVoices";
+@@ -129,7 +129,7 @@ export function CallTargetButton({
+   const { dispatch, flushBotPatches } = useStoreActions();
+   const showThreads = useShowThreads();
+   const { capabilities: desktop, ready: capabilitiesReady } = useDesktopCapabilities();
+-  const capabilities = meetingMembers ? speechCapabilities(desktop, config) : desktop;
++  const capabilities = meetingMembers || localSpeechChosen(config) ? speechCapabilities(desktop, config) : desktop;
+   const media = useLiveMedia();
+   const liveThreadId = liveCapable ? threadId : undefined;
+   const canLive = liveThreadId !== undefined;
+@@ -257,7 +257,10 @@ export function CallTargetButton({
+     }
+     onStart("turns");
+     if (startTurns) startTurns();
+-    else startCall(targetId);
++    else {
++      startCall(targetId);
++      if (localSpeechChosen(config)) speaker.primeCallPlayback();
++    }
+   };
+ 
+   // The Simple composer's + menu: the same choice as this button's own call-mode menu, which it replaces there.
+@@ -564,7 +567,8 @@ function Call({ bot }: { bot: Bot }) {
+   const config = useStoreSelector((state) => state.config);
+   const dispatch = useStoreDispatch();
+   // One bridge for the whole call: a voice change mid-call must not stop or hear through another.
+-  const [nativeDirect] = useState(() => globalThis.window?.ogb?.roomSpeech);
++  const [localCall] = useState(() => localSpeechChosen(config));
++  const [nativeDirect] = useState(() => localCall ? undefined : globalThis.window?.ogb?.roomSpeech);
+   const [bridge] = useState(() => nativeDirect ? undefined : speechBridge(config));
+   /** The native direct mode reads a whole reply once it is saved; every other call reads it as it is written. */
+   const [voice] = useState(() => nativeDirect ? null : new TurnsCallVoice(
+@@ -723,6 +727,7 @@ function Call({ bot }: { bot: Bot }) {
+       if (!said) return listen();
+ 
+       const open = askedApproval.current;
++      if (localCall && open) { endCall(bot.id); return; }
+       if (open) {
+         if (open.submitted) {
+           move("working");
+@@ -846,6 +851,7 @@ function Call({ bot }: { bot: Bot }) {
+         }
+       });
+     }
++    if (localCall && approval) { endCall(bot.id); return; }
+     if (approval && askedApproval.current?.requestId !== approval.requestId && phaseRef.current !== "speaking") {
+       askedApproval.current = {
+         requestId: approval.requestId,
+@@ -904,6 +910,15 @@ function Call({ bot }: { bot: Bot }) {
+     settle.current();
+   }, [listen, voice]);
+ 
++  useEffect(() => {
++    if (!localCall) return;
++    const visible = () => { if (document.hidden) endCall(bot.id); };
++    const pageHide = () => { endCall(bot.id); };
++    document.addEventListener("visibilitychange", visible);
++    window.addEventListener("pagehide", pageHide);
++    return () => { document.removeEventListener("visibilitychange", visible); window.removeEventListener("pagehide", pageHide); };
++  }, [bot.id, localCall]);
++
+   useEffect(() => {
+     const onKey = (e: KeyboardEvent) => {
+       const key = callKey(e);
+@@ -952,6 +967,7 @@ function Call({ bot }: { bot: Bot }) {
+     <TurnsCallBar
+       callId={bot.id}
+       label={t("call.turns.with", { name: bot.name })}
++      people={localCall ? <span className="w-full text-[11px] text-ink-secondary">{t("call.turns.localVoice")}</span> : undefined}
+       keysHint={nativeDirect ? t("call.live.hangUp") : t("call.turns.keysHint", { keys: pushToTalkKeys() })}
+       avatar={<BotAvatar bot={bot} state={mascotState} size={24} />}
+       name={bot.name}
+diff --git a/src/components/ComposerPlusMenu.tsx b/src/components/ComposerPlusMenu.tsx
+index 48457e9..757af83 100644
+--- a/src/components/ComposerPlusMenu.tsx
++++ b/src/components/ComposerPlusMenu.tsx
+@@ -12,7 +12,7 @@ import { useBackLayer } from "@/hooks/use-back-layer";
+ import { useAdvancedMode } from "@/lib/interface-mode";
+ import { CALL_MODES, effectiveCallMode, useCallMode } from "@/lib/call-mode";
+ import { callCapabilityHelp } from "@/lib/call-capability";
+-import { listensHere, missingListenKey, speechBridge } from "@/lib/speech";
++import { listensHere, missingListenKey, speechBridge, speechCapabilities } from "@/lib/speech";
+ import { requestCallStart } from "@/lib/call-start-request";
+ import { useOnCall } from "@/lib/call";
+ import { isLiveCallRunning, useLiveMedia } from "@/lib/live-call-media";
+@@ -162,7 +162,7 @@ export function ComposerPlusMenu({ onAttach, goal, showAndTellBotId, approval, c
+   const storedMode = useCallMode();
+   const onCall = useOnCall();
+   const media = useLiveMedia();
+-  const turnsCanRun = !ready || capabilities.dictation.available;
++  const turnsCanRun = !ready || speechCapabilities(capabilities, config).dictation.available;
+   const callMode = effectiveCallMode(storedMode, { turnsCanRun, canLive: true });
+   const turnsHelp = !ready || listensHere(capabilities, config) ? null : callCapabilityHelp(capabilities, Boolean(speechBridge(config)?.speechStart), missingListenKey(capabilities, config));
+   // As the call button, which hides while Live is the mode and its line is held on another device.
+diff --git a/src/components/GroupCallView.tsx b/src/components/GroupCallView.tsx
+index 69df5c4..9df70cf 100644
+--- a/src/components/GroupCallView.tsx
++++ b/src/components/GroupCallView.tsx
+@@ -1,7 +1,7 @@
+ import { useEffect, useRef, useState, type ReactNode } from "react";
+ import { createPortal } from "react-dom";
+ import { t } from "@/lib/i18n";
+-import { onHelper, speechBridge, speechCapabilities } from "@/lib/speech";
++import { localSpeechChosen, onHelper, speechBridge, speechCapabilities } from "@/lib/speech";
+ import { groupDisplayName } from "@/lib/group-name";
+ import { useCallThread, useOnCall } from "@/lib/call";
+ import { startMeeting } from "@/lib/meeting";
+@@ -66,7 +66,7 @@ export function GroupCallButton({ group, members, placement, fill, ink }: { grou
+   });
+   const cancel = () => { request.current++; setBlocked(null); setChecking(false); };
+   const config = useStoreSelector((state) => state.config);
+-  if (group.dm || config?.team || config?.hostedWorkspace) return null;
++  if (group.dm || config?.team || config?.hostedWorkspace || localSpeechChosen(config)) return null;
+   const nativeRoom = Boolean(globalThis.window?.ogb?.roomSpeech);
+   if (ready && !nativeRoom && !speechCapabilities(capabilities, config).dictation.available) return null;
+   return (
+diff --git a/src/components/TurnsCallGuard.tsx b/src/components/TurnsCallGuard.tsx
+index 5e86ce2..c7e308c 100644
+--- a/src/components/TurnsCallGuard.tsx
++++ b/src/components/TurnsCallGuard.tsx
+@@ -3,7 +3,8 @@ import { callKey, callThread, currentCall, deferCallCleanup, endCall } from "@/l
+ import { t } from "@/lib/i18n";
+ import { desktopShowsOtherServer } from "@/lib/other-server";
+ import { speaker } from "@/lib/tts";
+-import { useStoreDispatch } from "@/state/store-select";
++import { useStoreDispatch, useStoreSelector } from "@/state/store-select";
++import { localSpeechChosen } from "@/lib/speech";
+ import type { Group, Message } from "@/state/store";
+ 
+ function remoteMacCall() {
+@@ -42,6 +43,7 @@ interface Props {
+ 
+ export function TurnsCallGuard({ name, id, threadId, room, messages, children }: Props) {
+   const dispatch = useStoreDispatch();
++  const local = useStoreSelector((state) => localSpeechChosen(state.config));
+   const remoteMac = remoteMacCall();
+   const destination = remoteMac ? JSON.stringify([
+     id, threadId, room?.name, room?.memberIds,
+@@ -49,7 +51,7 @@ export function TurnsCallGuard({ name, id, threadId, room, messages, children }:
+   ]) : null;
+   const [original] = useState(destination);
+   const changed = destination !== original;
+-  const pending = remoteMac && messages.some(({ kind, card }) =>
++  const pending = (remoteMac || local) && messages.some(({ kind, card }) =>
+     kind === "options" && card?.requestId && !card.answered && !card.dismissed && (!card.tool || !card.expired),
+   );
+   // A resolved card is not consent to start another capture at the current destination.
+diff --git a/src/components/VoiceHearingSetting.tsx b/src/components/VoiceHearingSetting.tsx
+index 29b33c4..23f847d 100644
+--- a/src/components/VoiceHearingSetting.tsx
++++ b/src/components/VoiceHearingSetting.tsx
+@@ -2,7 +2,7 @@ import { useContext, useState } from "react";
+ import { api, type ConfigStatus } from "@/state/store";
+ import { sameFields, useStoreDispatch, useStoreSelector } from "@/state/store-select";
+ import { intlLocale, t } from "@/lib/i18n";
+-import { ownElevenLabsKey, scribeChosen } from "@/lib/speech";
++import { localSpeechChosen, ownElevenLabsKey, scribeChosen } from "@/lib/speech";
+ import { Select } from "./Select";
+ import { SettingRow, SettingsLook, Switch } from "./SettingsPrimitives";
+ 
+@@ -27,8 +27,9 @@ export function languageOptions(saved = ""): Array<{ code: string; name: string
+ /** "Hear me with ElevenLabs": dictation and Take turns go to Scribe with the person's own key, in the language they pick.
+  * Shown only while their own ElevenLabs key is saved; off, every computer keeps its usual way of listening. */
+ export function VoiceHearingSetting() {
+-  const { hasKey, on, language } = useStoreSelector((s) => ({
++  const { hasKey, on, language, local } = useStoreSelector((s) => ({
+     hasKey: ownElevenLabsKey(s.config),
++    local: localSpeechChosen(s.config),
+     on: scribeChosen(s.config),
+     language: s.config?.tts?.hearLanguage ?? "",
+   }), sameFields);
+@@ -36,6 +37,10 @@ export function VoiceHearingSetting() {
+   const [saving, setSaving] = useState(false);
+   const [error, setError] = useState<string | null>(null);
+   const settings = useContext(SettingsLook);
++  if (local) return <div data-voice-hearing className="px-3 py-2.5">
++    <div className="text-[14px] font-medium text-ink">{t("call.turns.localVoice")}</div>
++    <div className="text-[12px] text-ink-secondary">{t("call.mode.turnsHintLocal")}</div>
++  </div>;
+   if (!hasKey) return null;
+   const save = (tts: { hearWith?: "device" | "elevenlabs"; hearLanguage?: string }) => {
+     setSaving(true);
+diff --git a/src/components/bot-panel/SettingsPage.tsx b/src/components/bot-panel/SettingsPage.tsx
+index d286fea..ebeebf3 100644
+--- a/src/components/bot-panel/SettingsPage.tsx
++++ b/src/components/bot-panel/SettingsPage.tsx
+@@ -9,7 +9,7 @@ import { mcpServersForBot, useMcpServers } from "@/lib/mcp-servers";
+ import { CALL_MODES, callModeHint, effectiveCallMode, setCallMode, useCallMode, type CallMode } from "@/lib/call-mode";
+ import { callCapabilityHelp } from "@/lib/call-capability";
+ import { imeComposing } from "@/lib/send-key";
+-import { listensHere, missingListenKey, speechBridge } from "@/lib/speech";
++import { listensHere, missingListenKey, speechBridge, speechCapabilities } from "@/lib/speech";
+ import { requestNotificationPermission } from "@/lib/notify";
+ import { useOwnerOrAdmin } from "@/lib/use-owner-or-admin";
+ import { isPlaceId, openPlacedBotThere, placedWords } from "@/lib/place-chat";
+@@ -101,7 +101,7 @@ export function SettingsPage({ bot, derived, renderPage, popup = null, onPopup }
+   };
+   const accessValue = [...new Set([actsLabel(displayedMode), ...(approval.choice ? [simpleApprovalLabel(approval.choice)] : [])])].join(" · ");
+ 
+-  const turnsCanRun = !ready || capabilities.dictation.available;
++  const turnsCanRun = !ready || speechCapabilities(capabilities, state.config).dictation.available;
+   const callMode = effectiveCallMode(storedCallMode, { turnsCanRun, canLive: true });
+   const turnsHelp = !ready || listensHere(capabilities, state.config) ? null : callCapabilityHelp(capabilities, Boolean(speechBridge(state.config)?.speechStart), missingListenKey(capabilities, state.config));
+   const callOptions: SegmentOption<CallMode>[] = CALL_MODES.map((entry) => ({
+diff --git a/src/lib/call-mode.ts b/src/lib/call-mode.ts
+index 090e6b0..9548fe0 100644
+--- a/src/lib/call-mode.ts
++++ b/src/lib/call-mode.ts
+@@ -4,7 +4,7 @@ import type { LiveProvider, LiveSettings } from "../../shared/wire";
+ import type { ConfigStatus } from "@/state/store";
+ import { desktopCapabilitiesNow } from "./desktop";
+ import { t } from "./i18n";
+-import { pageRecords, scribeChosen } from "./speech";
++import { localSpeechChosen, pageRecords, scribeChosen } from "./speech";
+ 
+ export type CallMode = "turns" | "live";
+ export const CALL_MODE_KEY = "openmausbot.callMode.v1";
+@@ -53,6 +53,7 @@ export function liveKeyFormKey(live: Partial<Pick<LiveSettings, "provider" | "az
+ export function callModeHint(mode: CallMode, where: { cloudHome?: boolean; config?: ConfigStatus | null } = {}): string {
+   if (mode === "live" && where.config?.live?.provider === "codex") return t("call.live.disclosureCodex");
+   if (mode === "live") return `${t("call.mode.liveHint")} ${liveDisclosure(where)}`;
++  if (localSpeechChosen(where.config)) return t("call.mode.turnsHintLocal");
+   const capabilities = desktopCapabilitiesNow();
+   if (capabilities.dictation.available && scribeChosen(where.config)) return t("call.mode.turnsHintEleven");
+   return t(pageRecords(capabilities, where.config) ? "call.mode.turnsHintFish" : "call.mode.turnsHint");
+diff --git a/src/lib/call.ts b/src/lib/call.ts
+index 7e2e6ed..1221da5 100644
+--- a/src/lib/call.ts
++++ b/src/lib/call.ts
+@@ -25,6 +25,7 @@ export function startCall(targetId: string, threadId?: string) {
+   if (current === targetId && thread === (threadId ?? null)) return;
+   // Silence both halves before ownership changes: the old overlay may not unmount until React's next render.
+   speaker.stop();
++  speaker.closeCallPlayback();
+   stopListening();
+   current = targetId;
+   thread = threadId ?? null;
+@@ -44,6 +45,7 @@ export function endCall(targetId?: string): boolean {
+   current = null;
+   thread = null;
+   speaker.stop();
++  speaker.closeCallPlayback();
+   stopListening();
+   notify();
+   return true;
+diff --git a/src/lib/fish-speech.test.ts b/src/lib/fish-speech.test.ts
+index 270bbe0..200fb38 100644
+--- a/src/lib/fish-speech.test.ts
++++ b/src/lib/fish-speech.test.ts
+@@ -7,7 +7,7 @@ vi.mock("@/state/api", async (importOriginal) => ({ ...(await importOriginal<typ
+ import { ApiError } from "@/state/api";
+ import { t } from "./i18n";
+ import { chooseMicrophone } from "./microphone";
+-import { createClip, createEndpointer, encodeWav, fishSpeech, rms } from "./fish-speech";
++import { createClip, createEndpointer, encodeWav, fishSpeech, resampleFrames, rms } from "./fish-speech";
+ 
+ const FRAME_MS = 64;
+ const loud = () => new Float32Array(1024).fill(0.2);
+@@ -73,6 +73,16 @@ describe("clip", () => {
+   });
+ });
+ 
++describe("local speech resampling", () => {
++  it("converts 48 kHz over recording-frame boundaries", () => {
++    const frames = [Float32Array.of(0, 0), Float32Array.of(0.6, 0.9, 0.9, 0.9)];
++    const out = resampleFrames(frames, 48_000)[0]!;
++    expect(out.length).toBe(2);
++    expect(out[0]).toBeCloseTo(0.2);
++    expect(out[1]).toBeCloseTo(0.9);
++  });
++});
++
+ describe("encodeWav", () => {
+   it("writes 16-bit mono PCM at the given rate, clamped", () => {
+     const wav = encodeWav([new Float32Array([0, 1, -1, 2])], 16_000);
+@@ -108,6 +118,7 @@ describe("Fish Audio listener", () => {
+   }
+   class FakeContext {
+     destination = {};
++    sampleRate = 16_000;
+     constructor(readonly options: { sampleRate: number }) {}
+     createMediaStreamSource() { return { connect() {}, disconnect() {} }; }
+     createScriptProcessor() {
+diff --git a/src/lib/fish-speech.ts b/src/lib/fish-speech.ts
+index e896e7a..30ae0a5 100644
+--- a/src/lib/fish-speech.ts
++++ b/src/lib/fish-speech.ts
+@@ -35,7 +35,7 @@ export type Heard = "waiting" | "speaking" | "done" | "empty";
+ 
+ /** `endpointMs` set: quiet that long after speech ends the turn. Unset: only the cap ends it. */
+ export function createEndpointer(endpointMs: number | undefined, frameMs = FRAME_MS, manualMaxMs = RECORDING_MAX_MS) {
+-  const cap = endpointMs === undefined ? manualMaxMs : CALL_TURN_MAX_MS;
++  const cap = endpointMs === undefined ? manualMaxMs : Math.min(CALL_TURN_MAX_MS, manualMaxMs);
+   let loud = 0;
+   let quiet = 0;
+   let elapsed = 0;
+@@ -178,6 +178,27 @@ async function transcribeSmallest(frames: Float32Array[], signal: AbortSignal) {
+   return transcribe(encodeWav(frames), "audio/wav", signal);
+ }
+ 
++/** Safari can supply 44.1/48 kHz even when 16 kHz is requested. Resample
++ * the entire recorded clip before encoding it, with box averaging when downsampling. */
++export function resampleFrames(frames: Float32Array[], sourceRate: number): Float32Array[] {
++  if (sourceRate === SAMPLE_RATE) return frames;
++  const total = frames.reduce((n, frame) => n + frame.length, 0);
++  const joined = new Float32Array(total);
++  let at = 0;
++  for (const frame of frames) { joined.set(frame, at); at += frame.length; }
++  const ratio = sourceRate / SAMPLE_RATE;
++  const result = new Float32Array(Math.floor(total / ratio));
++  for (let i = 0; i < result.length; i++) {
++    const a = i * ratio, b = Math.min(total, (i + 1) * ratio);
++    let weighted = 0;
++    for (let j = Math.floor(a); j < Math.ceil(b); j++) {
++      weighted += (joined[j] ?? 0) * Math.max(0, Math.min(b, j + 1) - Math.max(a, j));
++    }
++    result[i] = weighted / (b - a);
++  }
++  return [result];
++}
++
+ async function upload(gen: number, frames: Float32Array[], abort: AbortController) {
+   try {
+     const { text } = await transcribeSmallest(frames, abort.signal);
+@@ -206,7 +227,7 @@ function finishCapture(gen: number) {
+   }
+   const abort = new AbortController();
+   session = { phase: "transcribing", abort };
+-  void upload(gen, clip.frames(), abort);
++  void upload(gen, resampleFrames(clip.frames(), mic.context.sampleRate), abort);
+ }
+ 
+ export const fishSpeech: SpeechBridge = {
+@@ -218,7 +239,9 @@ export const fishSpeech: SpeechBridge = {
+     let mic: Mic;
+     try {
+       stream = await openMicrophone((audio) => navigator.mediaDevices.getUserMedia({ audio }));
+-      const context = new AudioContext({ sampleRate: SAMPLE_RATE });
++      let context: AudioContext;
++      try { context = new AudioContext({ sampleRate: SAMPLE_RATE }); }
++      catch { context = new AudioContext(); }
+       mic = { stream, context, source: context.createMediaStreamSource(stream), processor: context.createScriptProcessor(FRAME_SAMPLES, 1, 1) };
+     } catch (error) {
+       stream?.getTracks().forEach((track) => track.stop());
+@@ -228,8 +251,9 @@ export const fishSpeech: SpeechBridge = {
+     }
+     if (gen !== generation) return release(mic);
+     const endpointed = options?.endpointMs !== undefined;
+-    const hear = createEndpointer(options?.endpointMs, FRAME_MS, options?.maxMs);
+-    const clip = createClip();
++    const frameMs = FRAME_SAMPLES / mic.context.sampleRate * 1000;
++    const hear = createEndpointer(options?.endpointMs, frameMs, options?.maxMs);
++    const clip = createClip(frameMs);
+     let announced = false;
+     mic.processor.onaudioprocess = (event) => {
+       if (gen !== generation) return;
+diff --git a/src/lib/speech.test.ts b/src/lib/speech.test.ts
+index 89fe03e..39b0602 100644
+--- a/src/lib/speech.test.ts
++++ b/src/lib/speech.test.ts
+@@ -300,3 +300,23 @@ describe("call speech-end note", () => {
+     expect(callSpeechEndNote(undefined)).toBe("composer.dictation.failed");
+   });
+ });
++
++describe("private local recognition", () => {
++  it("enables a remote browser with an available mic without a cloud key", () => {
++    const cfg = { tts: { localAsr: true } } as unknown as ConfigStatus;
++    vi.stubGlobal("window", {});
++    vi.stubGlobal("isSecureContext", true);
++    vi.stubGlobal("navigator", { mediaDevices: { getUserMedia: vi.fn() } });
++    vi.stubGlobal("AudioContext", function () {});
++    const caps = withDictation({ available: false, engine: "none", onDevice: false });
++    expect(listensHere(caps, cfg)).toBe(true);
++    expect(missingListenKey(caps, cfg)).toBeNull();
++    expect(recordsClips(speechBridge(cfg))).toBe(true);
++  });
++  it("fails closed when local capture is unavailable", () => {
++    const cfg = { tts: { localAsr: true } } as unknown as ConfigStatus;
++    vi.stubGlobal("navigator", {});
++    expect(speechBridge(cfg)).toBeUndefined();
++    expect(listensHere(withDictation(FISH), cfg)).toBe(false);
++  });
++});
+diff --git a/src/lib/speech.ts b/src/lib/speech.ts
+index 664da6b..18a0c5a 100644
+--- a/src/lib/speech.ts
++++ b/src/lib/speech.ts
+@@ -7,6 +7,18 @@ import { fishSpeech, type SpeechBridge } from "./fish-speech";
+ import { t } from "./i18n";
+ import { chosenMicrophone } from "./microphone";
+ 
++export const localSpeechChosen = (config: ConfigStatus | null | undefined) => config?.tts?.localAsr === true;
++export const localSpeechHere = (config: ConfigStatus | null | undefined): boolean =>
++  localSpeechChosen(config) && Boolean(globalThis.isSecureContext)
++    && typeof globalThis.AudioContext === "function"
++    && typeof globalThis.navigator?.mediaDevices?.getUserMedia === "function"
++    && !config?.cloudHome && !config?.team && !config?.hostedWorkspace;
++
++const localSpeech: SpeechBridge = {
++  ...fishSpeech,
++  speechStart: (options) => fishSpeech.speechStart({ ...options, maxMs: 59_000 }),
++};
++
+ const deepseekSpeech: SpeechBridge = {
+   ...fishSpeech,
+   speechStart: (options) => fishSpeech.speechStart({ ...options, maxMs: DEEPSEEK_RECORDING_MAX_MS }),
+@@ -31,6 +43,9 @@ const windowsKeyHears = (capabilities: DesktopCapabilities, config: ConfigStatus
+   capabilities.dictation.engine === "windows-speech" && fishListeningReady(config);
+ 
+ export function speechCapabilities(capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined): DesktopCapabilities {
++  if (localSpeechChosen(config)) return localSpeechHere(config)
++    ? { ...capabilities, dictation: { available: true, engine: "fish-audio", onDevice: false } }
++    : { ...capabilities, dictation: { available: false, engine: "none", onDevice: false, reasonCode: "desktop-app-required" } };
+   if (capabilities.dictation.reasonCode !== "desktop-app-required" || globalThis.window?.ogb
+     || !config || config.cloudHome || config.team || config.hostedWorkspace
+     || !globalThis.isSecureContext || typeof globalThis.AudioContext !== "function"
+@@ -89,6 +104,7 @@ export function helperBridge(helper: NonNullable<Window["ogb"]>): SpeechBridge {
+  * Fish Audio or ElevenLabs), or the desktop app's helper. */
+ export function speechBridge(config: ConfigStatus | null | undefined): SpeechBridge | Window["ogb"] {
+   const capabilities = speechCapabilities(desktopCapabilitiesNow(), config);
++  if (localSpeechChosen(config)) return localSpeechHere(config) ? localSpeech : undefined;
+   if (capabilities.dictation.available && scribeChosen(config)) return fishSpeech;
+   if (capabilities.dictation.available && deepseekHears(config)) return deepseekSpeech;
+   if (pageRecords(capabilities, config)) return fishSpeech;
+@@ -103,7 +119,7 @@ export function onHelper(bridge: SpeechBridge | Window["ogb"]): boolean {
+ }
+ 
+ /** The page's recorder hears a clip only at its end, so stopping the mic must finish it. */
+-export const recordsClips = (bridge: SpeechBridge | Window["ogb"]) => bridge === fishSpeech || bridge === deepseekSpeech;
++export const recordsClips = (bridge: SpeechBridge | Window["ogb"]) => bridge === fishSpeech || bridge === deepseekSpeech || bridge === localSpeech;
+ 
+ /** Stops whichever bridge is listening, for a caller that cannot know which one started. */
+ export function stopListening(): void {
+@@ -114,6 +130,7 @@ export function stopListening(): void {
+ /** A key the server listens with: DeepSeek while it is the voice; otherwise Fish Audio, or the person's own
+  * ElevenLabs key (not the plan's included voice). */
+ export function fishListeningReady(config: ConfigStatus | null | undefined): boolean {
++  if (localSpeechChosen(config)) return true;
+   if (scribeChosen(config)) return true;
+   if (deepseekHears(config)) return savedState(keyEntry("deepseek"), config).configured;
+   if (savedState(keyEntry("fishAudio"), config).configured) return true;
+@@ -122,6 +139,7 @@ export function fishListeningReady(config: ConfigStatus | null | undefined): boo
+ 
+ /** The key this computer still needs before the server can hear it, if any. */
+ export function missingListenKey(capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined): "fish" | "deepseek" | null {
++  if (localSpeechChosen(config)) return null;
+   if (!serverHears(capabilities, config) || fishListeningReady(config)) return null;
+   return deepseekHears(config) ? "deepseek" : "fish";
+ }
+@@ -131,6 +149,7 @@ export const listenKeyId = (missing: "fish" | "deepseek"): KeyId => (missing ===
+ 
+ /** Whether speech can be heard here: the engine is there and, through the server, so is a saved key. */
+ export function listensHere(capabilities: DesktopCapabilities, config: ConfigStatus | null | undefined): boolean {
++  if (localSpeechChosen(config)) return localSpeechHere(config);
+   return capabilities.dictation.available && missingListenKey(capabilities, config) === null;
+ }
+ 
+diff --git a/src/lib/tts/index.ts b/src/lib/tts/index.ts
+index 120f2fe..881c360 100644
+--- a/src/lib/tts/index.ts
++++ b/src/lib/tts/index.ts
+@@ -63,6 +63,7 @@ export class Speaker {
+   private watchers = new Set<(s: SpeechSnapshot) => void>();
+   private token = 0;
+   private audio: HTMLAudioElement | null = null;
++  private callAudio: HTMLAudioElement | null = null;
+   private startAudio: (() => void) | null = null;
+   private playAttempt = 0;
+   private objectUrl: string | null = null;
+@@ -141,6 +142,22 @@ export class Speaker {
+     cut?.();
+   }
+ 
++  /** Reuse one explicitly primed media element for later asynchronous speech on iOS. */
++  primeCallPlayback() {
++    this.closeCallPlayback();
++    try {
++      const audio = new Audio("data:audio/wav;base64,UklGRmQBAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==");
++      this.callAudio = audio;
++      void audio.play().catch(() => {});
++    } catch { /* The existing playback error UI remains available. */ }
++  }
++
++  closeCallPlayback() {
++    const audio = this.callAudio;
++    this.callAudio = null;
++    if (audio) { audio.pause(); audio.src = ""; }
++  }
++
+   claimExternalVoice(pause: () => void): () => void {
+     this.stop();
+     const claim = { pause };
+@@ -471,7 +488,8 @@ export class Speaker {
+       if (!live()) return resolve(false);
+       this.teardownAudio();
+       const url = URL.createObjectURL(blob);
+-      const audio = new Audio(url);
++      const audio = this.callAudio ?? new Audio(url);
++      if (this.callAudio) audio.src = url;
+       audio.playbackRate = playbackRate;
+       audio.preservesPitch = true;
+       this.audio = audio;
+diff --git a/src/locales/en.json b/src/locales/en.json
+index 6261c59..51f2017 100644
+--- a/src/locales/en.json
++++ b/src/locales/en.json
+@@ -16023,5 +16023,7 @@
+   "resultTemplate.tie": "Tied for lowest",
+   "resultTemplate.title": "Compare stays",
+   "resultTemplate.total": "Total",
+-  "resultTemplate.try": "Try sample"
++  "resultTemplate.try": "Try sample",
++  "call.mode.turnsHintLocal": "Take turns. Speech is recognized privately on your server; replies use the selected AI voice. The bot engine still receives text. Review approval requests in chat.",
++  "call.turns.localVoice": "Local speech · AI-generated voice"
+ }
+diff --git a/src/locales/fr.json b/src/locales/fr.json
+index b90aefc..3423b58 100644
+--- a/src/locales/fr.json
++++ b/src/locales/fr.json
+@@ -6010,5 +6010,7 @@
+   "palette.messages": "Messages",
+   "voice.microphone.lost": "Le micro choisi a été déconnecté, l'appel ne vous entend donc plus. Rebranchez-le ou choisissez un autre micro dans Réglages, puis relancez l'appel.",
+   "liveConnection.offlineBrief": "Vous êtes hors ligne.",
+-  "liveConnection.helpBrief": "Toujours pas de connexion."
++  "liveConnection.helpBrief": "Toujours pas de connexion.",
++  "call.mode.turnsHintLocal": "Parlez à tour de rôle. La reconnaissance vocale se fait sur votre serveur ; les réponses utilisent la voix IA choisie. Le moteur du bot reçoit toujours le texte. Validez les demandes d’autorisation dans le chat.",
++  "call.turns.localVoice": "Reconnaissance locale · voix générée par IA"
+ }
+diff --git a/src/state/config-status.ts b/src/state/config-status.ts
+index 03fc6cf..c75284c 100644
+--- a/src/state/config-status.ts
++++ b/src/state/config-status.ts
+@@ -141,6 +141,8 @@ export interface ConfigStatus {
+     callPauseMs?: number;
+     /** "elevenlabs": the person chose to be heard through their own ElevenLabs key (Scribe). Absent: the default. */
+     hearWith?: "elevenlabs";
++    /** Operator-configured local server speech recognition. */
++    localAsr?: boolean;
+     /** The language the person speaks to Scribe (ISO 639 code); absent lets Scribe detect it. */
+     hearLanguage?: string;
+     /** Fish Audio speech model; present only while Fish is the provider. */

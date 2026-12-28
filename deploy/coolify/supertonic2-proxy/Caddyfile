@@ -25,3 +25,27 @@ http://127.0.0.1:8701 {
 
 	respond 404
 }
+
+# Recognition stays on the same app-only loopback namespace.
+http://127.0.0.1:8702 {
+	bind 127.0.0.1
+
+	@health {
+		method GET
+		path /health
+	}
+	handle @health {
+		reverse_proxy unix//run/whisper/asr.sock
+	}
+	@asr {
+		method POST
+		path /transcribe
+	}
+	handle @asr {
+		request_body {
+			max_size 1920044
+		}
+		reverse_proxy unix//run/whisper/asr.sock
+	}
+	respond 404
+}

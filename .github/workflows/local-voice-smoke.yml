@@ -1,0 +1,39 @@
+name: Local voice Linux smoke
+on:
+  push:
+    branches: [feature/local-whisper-turns]
+    paths:
+      - deploy/coolify/local-voice/**
+      - deploy/coolify/whisper-local/**
+      - deploy/coolify/supertonic2-proxy/**
+      - docker-compose.coolify.yaml
+      - .github/workflows/local-voice-smoke.yml
+permissions:
+  contents: read
+concurrency:
+  group: local-voice-smoke-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  linux:
+    if: github.repository == 'Malick44/OpenMausBot' && github.ref == 'refs/heads/feature/local-whisper-turns'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Check configuration and worker tests
+        run: |
+          DOMAIN=fixture.invalid CLOUDFLARE_TUNNEL_TOKEN=fixture docker compose -f docker-compose.coolify.yaml config --quiet
+          (cd deploy/coolify/whisper-local && python3 -m unittest -v test_server.py)
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends espeak-ng ffmpeg
+      - name: Build local inference and loopback proxy
+        run: |
+          docker build --platform linux/amd64 -t omb-whisper-local:smoke deploy/coolify/whisper-local
+          docker build --platform linux/amd64 -t omb-local-voice-proxy:smoke deploy/coolify/supertonic2-proxy
+      - name: Build exact upstream app with local voice changes
+        run: |
+          docker build --platform linux/amd64 --build-arg ENGINES= --build-arg GROK_VERSION= -t omb-local-voice:smoke deploy/coolify/local-voice
+      - name: Real local speech through authenticated application route
+        run: bash deploy/coolify/whisper-local/smoke.sh

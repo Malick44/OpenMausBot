@@ -24,7 +24,7 @@ services:
       - systempaths=unconfined
       - no-new-privileges=true
     build:
-      context: ./deploy/local
+      context: ./deploy/coolify/local-voice
       args:
         BASE_IMAGE: ghcr.io/milind-soni/openmausbot:v0.1.223
         ENGINES: ${ENGINES:-@anthropic-ai/claude-code @openai/codex}
@@ -34,6 +34,7 @@ services:
       - omb-edge:/run/openmausbot
     environment:
       OMB_BOT_BOX: required
+      OMB_LOCAL_WHISPER: "1"
       OMB_PORT: "8799"
       OMB_WEBHOOK_PORT: "8800"
       OMB_TUNNEL_SOCKET: /run/openmausbot/http.sock
@@ -88,6 +89,38 @@ services:
       start_period: 90s
       retries: 3
 
+  # Local recognition: no Internet, no published ports, no app data.
+  whisper:
+    build:
+      context: ./deploy/coolify/whisper-local
+    restart: unless-stopped
+    network_mode: none
+    environment:
+      CLOUDFLARE_TUNNEL_TOKEN: "not-used-by-local-speech"
+    volumes:
+      - type: volume
+        source: whisper-socket
+        target: /run/whisper
+        volume:
+          nocopy: true
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    cpus: 1.5
+    mem_limit: 1g
+    memswap_limit: 1g
+    pids_limit: 48
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m,uid=65532,gid=65532,mode=0700
+    healthcheck:
+      test: ["CMD", "python", "-c", "import server; assert server.health()"]
+      interval: 30s
+      timeout: 5s
+      start_period: 30s
+      retries: 3
+
   # Only the app's own network namespace can reach this loopback listener.
   supertonic-proxy:
     build:
@@ -102,10 +135,18 @@ services:
         restart: true
       supertonic:
         condition: service_started
+      whisper:
+        condition: service_started
     volumes:
       - type: volume
         source: supertonic-socket
         target: /run/supertonic
+        read_only: true
+        volume:
+          nocopy: true
+      - type: volume
+        source: whisper-socket
+        target: /run/whisper
         read_only: true
         volume:
           nocopy: true
@@ -169,6 +210,12 @@ volumes:
       o: mode=1777,size=1m
   # Only the model and the loopback-only proxy see this private ephemeral socket.
   supertonic-socket:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: uid=65532,gid=65532,mode=0700,size=1m,nosuid,nodev,noexec
+  # Private ASR socket; only the model and the loopback proxy mount it.
+  whisper-socket:
     driver_opts:
       type: tmpfs
       device: tmpfs

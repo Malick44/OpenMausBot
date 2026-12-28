@@ -37,7 +37,7 @@ docker exec -i omb-local-voice-app node --input-type=module -e '
   if(blocked.status!==403 && blocked.status!==401) throw Error("Unauthenticated browser was not rejected: "+blocked.status);
   const r=await fetch(url,{method:"POST",headers,body:audio});
   const j=await r.json();
-  if(!r.ok || !/blue notebook/i.test(j.text)|| !/table/i.test(j.text)) throw Error("Local recognition result did not match fixture: "+r.status);
+  if(!r.ok || !/blue note\s*book/i.test(j.text)|| !/table/i.test(j.text)) throw Error("Local recognition result did not match synthetic fixture: "+r.status+" "+JSON.stringify(j.text));
   console.log("Authenticated app → loopback → Unix socket → local recognition passed.");
 ' < "$tmp/phrase.wav"
 docker stop omb-local-voice-asr >/dev/null

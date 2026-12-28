@@ -37,3 +37,27 @@ jobs:
           docker build --platform linux/amd64 --build-arg ENGINES= --build-arg GROK_VERSION= -t omb-local-voice:smoke deploy/coolify/local-voice
       - name: Real local speech through authenticated application route
         run: bash deploy/coolify/whisper-local/smoke.sh
+      - name: Export tested source-only Linux artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/local-voice-artifacts/app /tmp/local-voice-artifacts/worker
+          app=$(docker create omb-local-voice:smoke)
+          worker=$(docker create omb-whisper-local:smoke)
+          trap 'docker rm -f "$app" "$worker" >/dev/null 2>&1 || true' EXIT
+          docker cp "$app:/app/dist" /tmp/local-voice-artifacts/app/dist
+          docker cp "$app:/app/dist-server" /tmp/local-voice-artifacts/app/dist-server
+          docker cp "$worker:/opt/whisper/whisper-cli" /tmp/local-voice-artifacts/worker/whisper-cli
+          docker cp "$worker:/opt/whisper/WHISPER-CPP-LICENSE" /tmp/local-voice-artifacts/worker/WHISPER-CPP-LICENSE
+          mkdir -p /tmp/local-voice-artifacts/output
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C /tmp/local-voice-artifacts/app -cf - dist dist-server | gzip -n > /tmp/local-voice-artifacts/output/app-v0.1.223-linux-amd64.tar.gz
+          tar --sort=name --owner=0 --group=0 --numeric-owner -C /tmp/local-voice-artifacts/worker -cf - whisper-cli WHISPER-CPP-LICENSE | gzip -n > /tmp/local-voice-artifacts/output/whisper-v1.9.6-linux-amd64.tar.gz
+          (cd /tmp/local-voice-artifacts/output && sha256sum *.tar.gz > SHA256SUMS)
+          printf '%s\n' "$GITHUB_SHA" > /tmp/local-voice-artifacts/output/CI_COMMIT
+          sha256sum deploy/coolify/local-voice/local-voice.patch | cut -d' ' -f1 > /tmp/local-voice-artifacts/output/PATCH_SHA256
+          ls -lh /tmp/local-voice-artifacts/output
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        with:
+          name: local-voice-tested-linux-artifacts
+          path: /tmp/local-voice-artifacts/output/
+          compression-level: 0
+          retention-days: 7

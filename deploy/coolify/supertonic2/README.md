@@ -63,11 +63,12 @@ focus, or touch). It doesn't require a mic or an external voice provider.
   listens within OMB's network namespace and forwards allowed methods/paths
   over the dedicated Unix socket; no body logging or runtime external request.
   Coolify supplies the resource .env to Compose services, so the model and
-  proxy both explicitly blank the tunnel token in their service environment,
-  overriding env_file. Both entrypoints also use an independent environment
+  proxy both set an inert, nonempty tunnel-token sentinel in their service
+  environment, overriding env_file. Coolify v4.7.13 backfills empty literals
+  from its resource DB, so a blank override would be unsafe. Both entrypoints also use an independent environment
   allowlist (no separate init process holding inherited variables). Verify
-  the token override by inspecting metadata **only for presence/empty state
-  without printing any values**, and confirm OMB/tunnel still operate. Docker
+  the token override by checking metadata **only for equality with the fixed
+  inert sentinel, without printing environment values**, and confirm OMB/tunnel still operate. Docker
   host/admin metadata remains separate; never put credentials in speech text. WAV is returned in memory with
   `Cache-Control: no-store`.
 - The existing authenticated OMB routes prepare/redact/split Markdown and

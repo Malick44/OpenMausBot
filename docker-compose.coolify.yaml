@@ -60,9 +60,10 @@ services:
       context: ./deploy/coolify/supertonic2
     restart: unless-stopped
     network_mode: none
-    # Coolify also injects the resource .env: explicit blank beats env_file.
+    # Coolify injects the resource .env and backfills empty values from its DB.
+    # Nonempty inert literal overrides env_file without modifying the real token.
     environment:
-      CLOUDFLARE_TUNNEL_TOKEN: ""
+      CLOUDFLARE_TUNNEL_TOKEN: "not-used-by-local-speech"
     volumes:
       - type: volume
         source: supertonic-socket
@@ -94,7 +95,7 @@ services:
     restart: unless-stopped
     network_mode: service:omb
     environment:
-      CLOUDFLARE_TUNNEL_TOKEN: ""
+      CLOUDFLARE_TUNNEL_TOKEN: "not-used-by-local-speech"
     depends_on:
       omb:
         condition: service_started

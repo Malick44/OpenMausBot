@@ -90,7 +90,7 @@ def main():
     for svc, image in ((model, MODEL_IMAGE), (proxy, PROXY_IMAGE)):
         svc.pop("build")
         svc["image"] = image
-        assert svc["environment"]["CLOUDFLARE_TUNNEL_TOKEN"] == ""
+        assert svc["environment"]["CLOUDFLARE_TUNNEL_TOKEN"] == "not-used-by-local-speech"
     socket_volume = source["volumes"]["supertonic-socket"]
     socket_volume.pop("name", None)
     fake = {"image": PYTHON_IMAGE, "command": ["python", "-c", "import time; time.sleep(3600)"]}
@@ -139,7 +139,7 @@ def main():
                     h = service["HostConfig"]
                     assert service["Config"]["User"] == "65532:65532"
                     env = service["Config"]["Env"]
-                    assert [value for value in env if value.startswith("CLOUDFLARE_TUNNEL_TOKEN=")] == ["CLOUDFLARE_TUNNEL_TOKEN="]
+                    assert [value for value in env if value.startswith("CLOUDFLARE_TUNNEL_TOKEN=")] == ["CLOUDFLARE_TUNNEL_TOKEN=not-used-by-local-speech"]
                     assert all("synthetic_tunnel_marker" not in value for value in env)
                     assert h["ReadonlyRootfs"] and h["NanoCpus"] == cpu
                     assert h["Memory"] == memory and h["MemorySwap"] == memory and h["PidsLimit"] == pids
@@ -157,8 +157,8 @@ def main():
                 for name in ("supertonic", "supertonic-proxy"):
                     # PID1 is the scrubbed runtime process, not an init still holding the inherited environment.
                     run("docker", "exec", cid(name), "sh", "-c",
-                        r"""set -e; vars=$(tr '\000' '\n' </proc/1/environ); test -n "$vars"; if printf '%s\n' "$vars" | grep -q -e CLOUDFLARE_TUNNEL_TOKEN= -e synthetic_tunnel_marker -e FIXTURE_FAKE_SECRET= -e synthetic_marker; then exit 1; fi""")
-                print("Container metadata blanks the dummy tunnel token; runtime PID1 environments contain neither dummy secret.")
+                        r"""set -e; vars=$(tr '\000' '\n' </proc/1/environ); test -n "$vars"; if printf '%s\n' "$vars" | grep -q -e CLOUDFLARE_TUNNEL_TOKEN= -e not-used-by-local-speech -e synthetic_tunnel_marker -e FIXTURE_FAKE_SECRET= -e synthetic_marker; then exit 1; fi""")
+                print("Container metadata replaces the dummy tunnel token with the inert sentinel; runtime PID1 environments contain neither dummy secret nor sentinel.")
 
             wait_ready()
             check_namespace()

@@ -26,7 +26,7 @@ services:
     build:
       context: ./deploy/coolify/local-voice
       args:
-        BASE_IMAGE: ghcr.io/milind-soni/openmausbot:v0.1.223
+        BASE_IMAGE: ghcr.io/milind-soni/openmausbot:v0.1.225
         ENGINES: ${ENGINES:-@anthropic-ai/claude-code @openai/codex}
     restart: unless-stopped
     volumes:
